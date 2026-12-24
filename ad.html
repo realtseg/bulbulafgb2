@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Redirect Admin</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            background-color: #f6f8fa;
+            display: flex;
+            justify-content: center;
+            padding: 40px 20px;
+            margin: 0;
+        }
+        .card {
+            background: white;
+            padding: 24px;
+            border-radius: 8px;
+            box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+            width: 100%;
+            max-width: 450px;
+        }
+        h2 { margin-top: 0; font-size: 1.25rem; }
+        label {
+            display: block;
+            font-size: 0.875rem;
+            font-weight: 600;
+            margin-top: 12px;
+            margin-bottom: 4px;
+        }
+        input {
+            width: 100%;
+            padding: 8px 10px;
+            box-sizing: border-box;
+            border: 1px solid #d0d7de;
+            border-radius: 6px;
+            font-size: 0.9rem;
+        }
+        button {
+            width: 100%;
+            margin-top: 16px;
+            padding: 10px;
+            background-color: #2da44e;
+            color: white;
+            border: none;
+            border-radius: 6px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+        button:hover { background-color: #2c974b; }
+        button.secondary {
+            background-color: #0969da;
+            margin-top: 8px;
+        }
+        #status {
+            margin-top: 14px;
+            font-size: 0.875rem;
+            padding: 10px;
+            border-radius: 6px;
+            display: none;
+        }
+        .success { background-color: #dafbe1; color: #1a7f37; }
+        .error { background-color: #ffebe9; color: #cf222e; }
+        .info { background-color: #ddf4ff; color: #0969da; }
+    </style>
+</head>
+<body>
+
+<div class="card">
+    <h2>Update Redirect Link</h2>
+    
+    <label for="owner">GitHub Username / Org</label>
+    <input type="text" id="owner" placeholder="e.g., octocat">
+
+    <label for="repo">Repository Name</label>
+    <input type="text" id="repo" placeholder="e.g., my-redirect">
+
+    <label for="token">Personal Access Token (Contents: Read/Write)</label>
+    <input type="password" id="token" placeholder="github_pat_...">
+
+    <button class="secondary" onclick="loadCurrentLink()">Load Current Link</button>
+
+    <hr style="margin: 20px 0; border: 0; border-top: 1px solid #e1e4e8;">
+
+    <label for="newUrl">Target URL (link.txt)</label>
+    <input type="url" id="newUrl" placeholder="https://example.com">
+
+    <button onclick="updateLink()">Save & Deploy to GitHub</button>
+
+    <div id="status"></div>
+</div>
+
+<script>
+    const FILE_PATH = 'link.txt';
+
+    // Restore saved settings from localStorage
+    window.onload = () => {
+        document.getElementById('owner').value = localStorage.getItem('gh_owner') || '';
+        document.getElementById('repo').value = localStorage.getItem('gh_repo') || '';
+        document.getElementById('token').value = localStorage.getItem('gh_token') || '';
+    };
+
+    function showStatus(message, type) {
+        const el = document.getElementById('status');
+        el.textContent = message;
+        el.className = type;
+        el.style.display = 'block';
+    }
+
+    function getCredentials() {
+        const owner = document.getElementById('owner').value.trim();
+        const repo = document.getElementById('repo').value.trim();
+        const token = document.getElementById('token').value.trim();
+        if (!owner || !repo || !token) {
+            showStatus('Please fill in Username, Repository, and Token.', 'error');
+            return null;
+        }
+        localStorage.setItem('gh_owner', owner);
+        localStorage.setItem('gh_repo', repo);
+        localStorage.setItem('gh_token', token);
+        return { owner, repo, token };
+    }
+
+    async function loadCurrentLink() {
+        const creds = getCredentials();
+        if (!creds) return;
+
+        showStatus('Fetching current link...', 'info');
+        try {
+            const res = await fetch(`https://api.github.com/repos/${creds.owner}/${creds.repo}/contents/${FILE_PATH}`, {
+                headers: {
+                    'Authorization': `Bearer ${creds.token}`,
+                    'Accept': 'application/vnd.github.v3+json'
+                }
+            });
+            if (!res.ok) throw new Error(`GitHub API Error: ${res.status}`);
+            const data = await res.json();
+            
+            // Decode Base64 content
+            const content = atob(data.content.replace(/\n/g, '')).trim();
+            document.getElementById('newUrl').value = content;
+            showStatus('Current link loaded.', 'success');
+        } catch (err) {
+            showStatus(err.message, 'error');
+        }
+    }
+
+    async function updateLink() {
+        const creds = getCredentials();
+        if (!creds) return;
+
+        const newUrl = document.getElementById('newUrl').value.trim();
+        if (!newUrl.startsWith('http://') && !newUrl.startsWith('https://')) {
+            showStatus('URL must start with http:// or https://', 'error');
+            return;
+        }
+
+        showStatus('Updating link.txt...', 'info');
+        const apiUrl = `https://api.github.com/repos/${creds.owner}/${creds.repo}/contents/${FILE_PATH}`;
+        const headers = {
+            'Authorization': `Bearer ${creds.token}`,
+            'Accept': 'application/vnd.github.v3+json',
+            'Content-Type': 'application/json'
+        };
+
+        try {
+            // 1. Get the current file SHA (required by GitHub API to update a file)
+            const getRes = await fetch(apiUrl, { headers });
+            if (!getRes.ok) throw new Error(`Could not fetch file SHA: ${getRes.status}`);
+            const getData = await getRes.json();
+
+            // 2. Commit the updated content (Base64 encoded)
+            const putRes = await fetch(apiUrl, {
+                method: 'PUT',
+                headers,
+                body: JSON.stringify({
+                    message: `Update link.txt to ${newUrl}`,
+                    content: btoa(newUrl + '\n'),
+                    sha: getData.sha
+                })
+            });
+
+            if (!putRes.ok) throw new Error(`Failed to update: ${putRes.status}`);
+            showStatus('Success! GitHub Pages will reflect the change in 1–2 minutes.', 'success');
+        } catch (err) {
+            showStatus(err.message, 'error');
+        }
+    }
+</script>
+</body>
+</html>

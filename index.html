@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Redirecting...</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            margin: 0;
+            background-color: #f8f9fa;
+            color: #333;
+        }
+        a { color: #0969da; }
+    </style>
+</head>
+<body>
+    <p id="status">Redirecting you shortly...</p>
+
+    <script>
+        async function redirect() {
+            const statusEl = document.getElementById('status');
+            try {
+                // Append timestamp to prevent browser caching of the old link
+                const response = await fetch(`link.txt?t=${Date.now()}`, { cache: 'no-store' });
+                if (!response.ok) throw new Error('Could not load link.txt');
+
+                const url = (await response.text()).trim();
+                
+                // Basic validation to ensure it's a valid HTTP/HTTPS URL
+                if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+                    statusEl.innerHTML = `Redirecting to <a href="${url}">${url}</a>...`;
+                    window.location.replace(url);
+                } else {
+                    statusEl.textContent = 'Invalid URL found in link.txt.';
+                }
+            } catch (error) {
+                console.error(error);
+                statusEl.textContent = 'Failed to fetch redirect link.';
+            }
+        }
+
+        redirect();
+    </script>
+</body>
+</html>
