@@ -33,6 +33,16 @@ export function parsePostLink(link) {
 
 const pagesBaseUrl = url("PAGES_BASE_URL").replace(/\/+$/, "");
 
+/** "CBE ንግድ ባንክ" → { am: "ንግድ ባንክ", en: "CBE" }. A label in one script only is used for both. */
+function splitByLanguage(label) {
+  const words = label.split(/\s+/);
+  const isAmharic = (word) => /\p{Script=Ethiopic}/u.test(word);
+  return {
+    am: words.filter(isAmharic).join(" ") || label,
+    en: words.filter((word) => !isAmharic(word)).join(" ") || label,
+  };
+}
+
 function loadBank(id, fund) {
   const P = id.toUpperCase();
   const page = required(`${P}${fund}_PAGE`);
@@ -41,7 +51,7 @@ function loadBank(id, fund) {
   return {
     id,
     fund,
-    button: required(`${P}_BUTTON`),
+    button: splitByLanguage(required(`${P}_BUTTON`)),
     name: both(`${P}_NAME`),
     app: required(`${P}_APP`),
     android: url(`${P}_ANDROID`),
