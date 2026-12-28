@@ -65,6 +65,7 @@ function loadFund(fund) {
 export const config = {
   botToken: optional("BOT_TOKEN"),
   receiptsChatId: optional("RECEIPTS_CHAT_ID"),
+  linksApiKey: optional("LINKS_ET_API_KEY"),
   media: list(optional("MEDIA_LINKS")).map((link) => {
     const post = parsePostLink(link);
     if (!post) problems.push(`MEDIA_LINKS: "${link}" is not a Telegram post link`);
