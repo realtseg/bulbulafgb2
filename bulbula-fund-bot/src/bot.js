@@ -3,6 +3,7 @@ import { Bot, GrammyError, InlineKeyboard, session } from "grammy";
 import { FileAdapter } from "@grammyjs/storage-file";
 import { ROOT, checkConfig, config, escapeHtml } from "./config.js";
 import { chooseLanguage, languageNames, t } from "./texts.js";
+import { canVerify, verifyPayment } from "./verify.js";
 
 checkConfig({ forBot: true });
 
@@ -132,11 +133,20 @@ wizard.on(["message:photo", "message:document"], async (ctx, next) => {
 
   const { lang, choice } = ctx.session;
   const album = ctx.message.media_group_id;
+  const bank = chosenBank(choice);
+  const caption = receiptCaption(ctx.from, choice, ctx.message.caption);
+  const verify = canVerify(bank);
   try {
-    await ctx.copyMessage(config.receiptsChatId, {
-      caption: receiptCaption(ctx.from, choice, ctx.message.caption),
+    const copy = await ctx.copyMessage(config.receiptsChatId, {
+      caption: verify ? `${caption}\n\n${CHECKING}` : caption,
       parse_mode: "HTML",
     });
+    if (verify) {
+      // Not awaited: a slow bank must not keep other users waiting.
+      const fileId = doc?.file_id ?? ctx.message.photo.at(-1).file_id;
+      const check = showResult(copy.message_id, caption, fileId, bank).finally(() => checks.delete(check));
+      checks.add(check);
+    }
   } catch (err) {
     console.error(`Receipt from ${ctx.from.id} was NOT delivered to RECEIPTS_CHAT_ID: ${err.message}`);
     return ctx.reply(t[lang].receiptFailed);
@@ -149,9 +159,43 @@ wizard.on(["message:photo", "message:document"], async (ctx, next) => {
   await ctx.reply(t[lang].receiptOk);
 });
 
+// ── Step 6: links.et result, added to the post in the log channel ─
+const CHECKING = "⏳ Checking payment…";
+const checks = new Set();
+
+async function showResult(messageId, caption, fileId, bank) {
+  let approved = false;
+  try {
+    approved = await verifyPayment(await download(fileId), bank);
+  } catch (err) {
+    console.error(`Screenshot could not be downloaded for checking: ${err.message}`);
+  }
+  const result = approved ? "✅ <b>Auto approved</b>" : "❌ <b>Verification error</b>";
+  const chat = config.receiptsChatId;
+  try {
+    await bot.api.editMessageCaption(chat, messageId, { caption: `${caption}\n\n${result}`, parse_mode: "HTML" });
+  } catch (err) {
+    console.error(`Caption was not updated, sending the result as a reply: ${err.message}`);
+    await bot.api
+      .sendMessage(chat, result, { parse_mode: "HTML", reply_parameters: { message_id: messageId } })
+      .catch((e) => console.error(`Verification result was not sent: ${e.message}`));
+  }
+}
+
+async function download(fileId) {
+  const file = await bot.api.getFile(fileId);
+  const res = await fetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`, {
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`Telegram answered ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+const chosenBank = (choice) => choice && config.funds[choice.fund].banks.find((b) => b.id === choice.bank);
+
 function receiptCaption(from, choice, note) {
   const fund = choice && config.funds[choice.fund];
-  const bank = fund?.banks.find((b) => b.id === choice.bank);
+  const bank = chosenBank(choice);
   const name = [from.first_name, from.last_name].filter(Boolean).join(" ");
   return [
     "🧾 <b>Payment screenshot</b>",
@@ -195,7 +239,14 @@ export async function main() {
   } catch (err) {
     console.warn(`[!] The bot cannot open RECEIPTS_CHAT_ID: ${err.message}`);
   }
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => bot.stop().then(() => process.exit(0)));
+  if (!config.linksApiKey) console.warn("[!] LINKS_ET_API_KEY is empty, so payments are not verified automatically.");
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, async () => {
+      await bot.stop();
+      await Promise.allSettled(checks); // finish the checks that are still running
+      process.exit(0);
+    });
+  }
   await bot.start({ onStart: (me) => console.log(`@${me.username} is running`) });
 }
 
