@@ -3,6 +3,7 @@ import { Bot, GrammyError, InlineKeyboard, session } from "grammy";
 import { FileAdapter } from "@grammyjs/storage-file";
 import { ROOT, checkConfig, config, escapeHtml } from "./config.js";
 import { chooseLanguage, languageNames, t } from "./texts.js";
+import { canVerify, verifyPayment } from "./verify.js";
 
 checkConfig({ forBot: true });
 
@@ -12,28 +13,17 @@ const wizard = bot.chatType("private");
 // Remembers each person's language and last chosen bank, also after a restart.
 wizard.use(
   session({
-    initial: () => ({ step: "language", lang: "am", choice: null, seen: false, replyTo: null }),
+    initial: () => ({ step: "language", lang: "am", choice: null }),
     storage: new FileAdapter({ dirName: path.join(ROOT, "sessions") }),
   }),
 );
 
 // ── Step 1: language ─────────────────────────────────────────
 wizard.command("start", async (ctx) => {
-  ctx.session.replyTo = null;
-  // "Reply" button in the logs channel
-  const target = ctx.match.match(/^reply_(\d+)_(\d+)$/);
-  if (target && (await isAdmin(ctx.from.id))) return askForReply(ctx, Number(target[1]), Number(target[2]));
-
   cancelPost2(ctx.chat.id);
   ctx.session.step = "language";
   ctx.session.choice = null;
   await askLanguage(ctx);
-
-  const title = ctx.session.seen ? "🔄 <b>Started the bot again</b>" : "🆕 <b>New person started the bot</b>";
-  ctx.session.seen = true;
-  await bot.api
-    .sendMessage(config.receiptsChatId, [title, ...sender(ctx.from)].join("\n"), { parse_mode: "HTML" })
-    .catch((err) => console.error(`Start was not logged: ${err.message}`));
 });
 
 const askLanguage = (ctx) =>
@@ -74,7 +64,7 @@ function bankList(fund, lang) {
   const keyboard = new InlineKeyboard();
   config.funds[fund].banks.forEach((bank, i) => {
     if (i && i % 2 === 0) keyboard.row();
-    keyboard.text(bank.button[lang], `bank:${fund}:${bank.id}:${lang}`);
+    keyboard.text(bank.button, `bank:${fund}:${bank.id}:${lang}`);
   });
   return keyboard;
 }
@@ -112,8 +102,8 @@ wizard.callbackQuery(/^bank:([12]):(\w+):(am|en)$/, async (ctx) => {
   const values = {
     bank: `<b>${escapeHtml(bank.name[lang])}</b>`,
     holder: escapeHtml(bank.holder),
-    // Inline code: tapping the number itself copies it.
-    account: `<code>${escapeHtml(bank.account)}</code>`,
+    // The "copy" language label gives the block its tap-to-copy header.
+    account: `<pre><code class="language-copy">${escapeHtml(bank.account)}</code></pre>`,
     app: escapeHtml(bank.app),
   };
   const text = escapeHtml(config.instructions[lang]).replace(/\{(bank|holder|account|app)\}/g, (_, k) => values[k]);
@@ -121,7 +111,6 @@ wizard.callbackQuery(/^bank:([12]):(\w+):(am|en)$/, async (ctx) => {
   await edit(ctx, text, {
     parse_mode: "HTML",
     reply_markup: new InlineKeyboard()
-      .copyText(`📋 copy ${bank.account}`, bank.account).row() // Telegram's own copy button
       .url(`Open ${bank.app} App`, bank.pageUrl).row()
       .text(t[lang].back, `back:${fund}:${lang}`),
   });
@@ -135,110 +124,93 @@ wizard.callbackQuery(/^back:([12]):(am|en)$/, async (ctx) => {
 
 wizard.on("callback_query:data", (ctx) => ack(ctx));
 
-// ── Admin's answer, written in the bot after tapping "Reply" ──
-async function isAdmin(userId) {
-  try {
-    const member = await bot.api.getChatMember(config.receiptsChatId, userId);
-    return member.status === "creator" || member.status === "administrator";
-  } catch (err) {
-    console.error(`Could not check admin ${userId}: ${err.message}`);
-    return false;
-  }
-}
-
-async function askForReply(ctx, userId, messageId) {
-  const chat = await bot.api.getChat(userId).catch(() => null);
-  const name = chat ? fullName(chat) : String(userId);
-  ctx.session.replyTo = { userId, messageId, name };
-  await ctx.reply(t[ctx.session.lang].replyPrompt(name), {
-    reply_markup: new InlineKeyboard().text(t[ctx.session.lang].cancel, "cancel-reply"),
-  });
-}
-
-wizard.callbackQuery("cancel-reply", async (ctx) => {
-  await ack(ctx);
-  ctx.session.replyTo = null;
-  await edit(ctx, t[ctx.session.lang].replyCancelled);
-});
-
-wizard.on("message", async (ctx, next) => {
-  const { replyTo, lang } = ctx.session;
-  if (!replyTo) return next();
-  ctx.session.replyTo = null; // one tap on "Reply" = one message
-  if (!(await isAdmin(ctx.from.id))) return next();
-  try {
-    await ctx.copyMessage(replyTo.userId, {
-      reply_parameters: { message_id: replyTo.messageId, allow_sending_without_reply: true },
-    });
-  } catch (err) {
-    return ctx.reply(t[lang].replyFailed(replyTo.name, err.description ?? err.message));
-  }
-  await ctx.reply(t[lang].replySent(replyTo.name));
-});
-
-// ── Step 5: everything people send goes to the logs channel ──
+// ── Step 5: payment screenshot (photo, image file or PDF) ────
 const thankedAlbums = new Set();
 
-wizard.on("message", async (ctx) => {
-  const { lang, choice, step } = ctx.session;
+wizard.on(["message:photo", "message:document"], async (ctx, next) => {
   const doc = ctx.message.document;
-  const isReceipt = Boolean(ctx.message.photo || (doc && /^(image\/|application\/pdf$)/.test(doc.mime_type ?? "")));
-  try {
-    await logMessage(ctx, isReceipt ? receiptLines(choice) : ["💬 <b>Message</b>"]);
-  } catch (err) {
-    console.error(`Message from ${ctx.from.id} was NOT delivered to RECEIPTS_CHAT_ID: ${err.message}`);
-    return ctx.reply(isReceipt ? t[lang].receiptFailed : t[lang].messageFailed);
-  }
+  if (doc && !/^(image\/|application\/pdf$)/.test(doc.mime_type ?? "")) return next();
 
+  const { lang, choice } = ctx.session;
   const album = ctx.message.media_group_id;
+  const bank = chosenBank(choice);
+  const caption = receiptCaption(ctx.from, choice, ctx.message.caption);
+  const verify = canVerify(bank);
+  try {
+    const copy = await ctx.copyMessage(config.receiptsChatId, {
+      caption: verify ? `${caption}\n\n${CHECKING}` : caption,
+      parse_mode: "HTML",
+    });
+    if (verify) {
+      // Not awaited: a slow bank must not keep other users waiting.
+      const fileId = doc?.file_id ?? ctx.message.photo.at(-1).file_id;
+      const check = showResult(copy.message_id, caption, fileId, bank).finally(() => checks.delete(check));
+      checks.add(check);
+    }
+  } catch (err) {
+    console.error(`Receipt from ${ctx.from.id} was NOT delivered to RECEIPTS_CHAT_ID: ${err.message}`);
+    return ctx.reply(t[lang].receiptFailed);
+  }
   if (album) {
-    if (thankedAlbums.has(album)) return; // several photos at once: thank once
+    if (thankedAlbums.has(album)) return; // several screenshots at once: thank once
     thankedAlbums.add(album);
     setTimeout(() => thankedAlbums.delete(album), 60_000).unref();
   }
-  if (step === "language" && !isReceipt) return askLanguage(ctx);
-  await ctx.reply(isReceipt ? t[lang].receiptOk : t[lang].messageOk);
+  await ctx.reply(t[lang].receiptOk);
 });
 
-async function logMessage(ctx, title) {
-  const m = ctx.message;
-  const header = [...title, ...sender(ctx.from)].join("\n");
-  const options = {
-    parse_mode: "HTML",
-    reply_markup: new InlineKeyboard().url("↩️ Reply", `https://t.me/${ctx.me.username}?start=reply_${ctx.from.id}_${m.message_id}`),
-  };
-  const withText = (text) => (text ? `${header}\n\n${escapeHtml(text)}` : header);
+// ── Step 6: links.et result, added to the post in the log channel ─
+const CHECKING = "⏳ Checking payment…";
+const checks = new Set();
 
-  if (m.text && m.text.length <= 3500) {
-    await bot.api.sendMessage(config.receiptsChatId, withText(m.text), options);
-  } else if ((m.photo || m.document || m.video || m.audio || m.voice || m.animation) && (m.caption ?? "").length <= 500) {
-    await ctx.copyMessage(config.receiptsChatId, { ...options, caption: withText(m.caption) });
-  } else {
-    // Stickers, locations, very long texts...: the message itself, then who sent it
-    const copy = await ctx.copyMessage(config.receiptsChatId);
-    await bot.api.sendMessage(config.receiptsChatId, header, {
-      ...options,
-      reply_parameters: { message_id: copy.message_id, allow_sending_without_reply: true },
-    });
+async function showResult(messageId, caption, fileId, bank) {
+  let approved = false;
+  try {
+    approved = await verifyPayment(await download(fileId), bank);
+  } catch (err) {
+    console.error(`Screenshot could not be downloaded for checking: ${err.message}`);
+  }
+  const result = approved ? "✅ <b>Auto approved</b>" : "❌ <b>Verification error</b>";
+  const chat = config.receiptsChatId;
+  try {
+    await bot.api.editMessageCaption(chat, messageId, { caption: `${caption}\n\n${result}`, parse_mode: "HTML" });
+  } catch (err) {
+    console.error(`Caption was not updated, sending the result as a reply: ${err.message}`);
+    await bot.api
+      .sendMessage(chat, result, { parse_mode: "HTML", reply_parameters: { message_id: messageId } })
+      .catch((e) => console.error(`Verification result was not sent: ${e.message}`));
   }
 }
 
-function receiptLines(choice) {
+async function download(fileId) {
+  const file = await bot.api.getFile(fileId);
+  const res = await fetch(`https://api.telegram.org/file/bot${config.botToken}/${file.file_path}`, {
+    signal: AbortSignal.timeout(60_000),
+  });
+  if (!res.ok) throw new Error(`Telegram answered ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
+const chosenBank = (choice) => choice && config.funds[choice.fund].banks.find((b) => b.id === choice.bank);
+
+function receiptCaption(from, choice, note) {
   const fund = choice && config.funds[choice.fund];
-  const bank = fund?.banks.find((b) => b.id === choice.bank);
+  const bank = chosenBank(choice);
+  const name = [from.first_name, from.last_name].filter(Boolean).join(" ");
   return [
     "🧾 <b>Payment screenshot</b>",
     `Purpose: ${fund ? escapeHtml(fund.purpose) : "not chosen"}`,
     `Bank: ${bank ? `${escapeHtml(bank.name.en)} (${escapeHtml(bank.account)})` : "not chosen"}`,
-  ];
+    `From: <a href="tg://user?id=${from.id}">${escapeHtml(name)}</a>${from.username ? ` @${from.username}` : ""}`,
+    `ID: <code>${from.id}</code>`,
+    note && `Note: ${escapeHtml(note.slice(0, 400))}`,
+  ].filter(Boolean).join("\n");
 }
 
-const fullName = (person) => [person.first_name, person.last_name].filter(Boolean).join(" ");
-
-const sender = (from) => [
-  `From: <a href="tg://user?id=${from.id}">${escapeHtml(fullName(from))}</a>${from.username ? ` @${from.username}` : ""}`,
-  `ID: <code>${from.id}</code>`,
-];
+// Anything else
+wizard.on("message", (ctx) =>
+  ctx.session.step === "language" ? askLanguage(ctx) : ctx.reply(t[ctx.session.lang].hint),
+);
 
 // ── Helpers ──────────────────────────────────────────────────
 // Telegram rejects answers to buttons tapped while the bot was offline; that is harmless.
@@ -262,12 +234,19 @@ export async function main() {
   try {
     const chat = await bot.api.getChat(config.receiptsChatId);
     if (chat.username) {
-      console.warn(`[!] RECEIPTS_CHAT_ID is @${chat.username}, a PUBLIC chat. Donors' screenshots and messages would be visible to everyone.`);
+      console.warn(`[!] RECEIPTS_CHAT_ID is @${chat.username}, a PUBLIC chat. Donors' screenshots would be visible to everyone.`);
     }
   } catch (err) {
     console.warn(`[!] The bot cannot open RECEIPTS_CHAT_ID: ${err.message}`);
   }
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => bot.stop().then(() => process.exit(0)));
+  if (!config.linksApiKey) console.warn("[!] LINKS_ET_API_KEY is empty, so payments are not verified automatically.");
+  for (const signal of ["SIGINT", "SIGTERM"]) {
+    process.once(signal, async () => {
+      await bot.stop();
+      await Promise.allSettled(checks); // finish the checks that are still running
+      process.exit(0);
+    });
+  }
   await bot.start({ onStart: (me) => console.log(`@${me.username} is running`) });
 }
 
